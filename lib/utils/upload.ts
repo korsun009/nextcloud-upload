@@ -8,8 +8,8 @@ import { getCurrentUser } from '@nextcloud/auth'
 import axios from '@nextcloud/axios'
 import axiosRetry, { exponentialDelay, isNetworkOrIdempotentRequestError } from 'axios-retry'
 import { getSharingToken } from '@nextcloud/sharing/public'
-
 import logger from './logger'
+import { newUploadId } from './uploadBatch.ts'
 
 axiosRetry(axios, { retries: 0 })
 
@@ -112,13 +112,10 @@ export const getChunk = function(file: File, start: number, length: number): Pro
 }
 
 /**
- * Create a temporary upload workspace to upload the chunks to
- * @param destinationFile The file name after finishing the chunked upload
- * @param retries number of retries
- * @param isPublic whether this upload is in a public share or not
- * @param customHeaders Custom HTTP headers used when creating the workspace (e.g. X-NC-Nickname for file drops)
+ * Allocate a unique URL before requesting a workspace so a lost response can be cleaned up.
+ * @param isPublic Whether the destination is a public share.
  */
-export const initChunkWorkspace = async function(destinationFile: string | undefined = undefined, retries: number = 5, isPublic: boolean = false, customHeaders: Record<string, string> = {}): Promise<string> {
+export function getChunkWorkspaceUrl(isPublic = false): string {
 	let chunksWorkspace: string
 	if (isPublic) {
 		chunksWorkspace = `${getBaseUrl()}/public.php/dav/uploads/${getSharingToken()}`
@@ -126,10 +123,22 @@ export const initChunkWorkspace = async function(destinationFile: string | undef
 		chunksWorkspace = generateRemoteUrl(`dav/uploads/${getCurrentUser()?.uid}`)
 	}
 
-	const hash = [...Array(16)].map(() => Math.floor(Math.random() * 16).toString(16)).join('')
-	const tempWorkspace = `web-file-upload-${hash}`
-	const url = `${chunksWorkspace}/${tempWorkspace}`
-	const headers = customHeaders
+	return `${chunksWorkspace}/web-file-upload-${newUploadId()}`
+}
+
+/**
+ * Create a temporary upload workspace to upload the chunks to
+ *
+ * @param destinationFile The file name after finishing the chunked upload
+ * @param retries number of retries
+ * @param isPublic whether this upload is in a public share or not
+ * @param customHeaders Custom HTTP headers used when creating the workspace (e.g. X-NC-Nickname for file drops)
+ * @param url The unique workspace for this upload attempt
+ * @param signal The signal for an in-flight creation request
+ * @param onUncertainRetry Records a retry after the creation response was lost
+ */
+export async function initChunkWorkspace(destinationFile?: string, retries = 5, isPublic = false, customHeaders: Record<string, string> = {}, url = getChunkWorkspaceUrl(isPublic), signal?: AbortSignal, onUncertainRetry?: () => void): Promise<string> {
+	const headers = { ...customHeaders }
 	if (destinationFile) {
 		headers.Destination = destinationFile
 	}
@@ -137,9 +146,17 @@ export const initChunkWorkspace = async function(destinationFile: string | undef
 	await axios.request({
 		method: 'MKCOL',
 		url,
+		...(signal && { signal }),
 		headers,
 		'axios-retry': {
 			retries,
+			...(onUncertainRetry && {
+				onRetry: (_count: number, error: AxiosError) => {
+					if (!error.response) {
+						onUncertainRetry()
+					}
+				},
+			}),
 			retryDelay: (retryCount: number, error: AxiosError) => exponentialDelay(retryCount, error, 1000),
 		},
 	})

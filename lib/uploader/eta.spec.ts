@@ -68,8 +68,14 @@ describe('ETA - status', () => {
 })
 
 describe('ETA - progress', () => {
-	beforeAll(() => vi.useFakeTimers())
-	afterAll(() => vi.useRealTimers())
+	beforeAll(() => {
+		vi.stubGlobal('_nc_l10n_locale', 'en_US')
+		vi.useFakeTimers()
+	})
+	afterAll(() => {
+		vi.unstubAllGlobals()
+		vi.useRealTimers()
+	})
 
 	test('progress calculation', () => {
 		const eta = new Eta({ start: true, total: 100 * 1024 * 1024, cutoffTime: 2.5 })

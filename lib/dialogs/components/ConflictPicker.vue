@@ -10,7 +10,7 @@
 		:show="opened"
 		:name="name"
 		size="large"
-		@closing="onCancel">
+		@closing="onCancel()">
 		<!-- Header -->
 		<div class="conflict-picker__header">
 			<!-- Description -->
@@ -70,7 +70,7 @@
 				:title="t('Cancel the entire operation')"
 				data-cy-conflict-picker-cancel
 				type="tertiary"
-				@click="onCancel">
+				@click="onCancel()">
 				{{ t('Cancel') }}
 			</NcButton>
 
@@ -151,6 +151,12 @@ export default defineComponent({
 	},
 
 	props: {
+		/** Incoming names which cannot be used for a second copy. */
+		reservedNames: {
+			type: Array as PropType<string[]>,
+			default: () => [],
+		},
+
 		/** Directory with the conflicts, its name is shown in the description */
 		dirname: {
 			type: String,
@@ -360,7 +366,7 @@ export default defineComponent({
 			}
 
 			const selectedOldNames = (this.oldSelected as Node[]).map((node: Node) => node.basename) as string[]
-			const directoryContent = this.content.map((node: Node) => node.basename) as string[]
+			const directoryContent = [...this.content.map((node: Node) => node.basename), ...this.reservedNames]
 
 			// Files that got selected twice (new and old) gets renamed
 			const renamed = [] as (File|FileSystemEntry|Node)[]
@@ -374,10 +380,11 @@ export default defineComponent({
 				toRename.forEach(file => {
 					const name = (file instanceof File || isFileSystemEntry(file)) ? file.name : file.basename
 					const newName = getUniqueName(name, directoryContent)
+					directoryContent.push(newName)
 					// If File, create a new one with the new name
 					if (file instanceof File || isFileSystemEntry(file)) {
 						// Keep the original file object and force rename
-						Object.defineProperty(file, 'name', { value: newName })
+						Object.defineProperty(file, 'name', { value: newName, configurable: true })
 						renamed.push(file)
 						return
 					}

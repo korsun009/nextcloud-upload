@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 import type { AxiosResponse } from 'axios'
+import type { UploadBatchEntry } from './uploader/batch.ts'
+
 import { getMaxChunksSize } from './utils/config.js'
 
 /**
@@ -22,6 +24,8 @@ export enum Status {
  * its progress, status, and cancellation signal.
  */
 export class Upload {
+	batchEntry?: Pick<UploadBatchEntry, 'batchId' | 'path'>
+	private readonly _managePhase: boolean
 	private _source: string
 	private _file: File
 	private _isChunked: boolean
@@ -35,13 +39,14 @@ export class Upload {
 	private _controller: AbortController
 	private _response: AxiosResponse|null = null
 
-	constructor(source: string, chunked = false, size: number, file: File) {
-		const maxChunkSize = getMaxChunksSize()
+	constructor(source: string, chunked = false, size: number, file: File, managePhase = false) {
+		this._managePhase = managePhase
+		const maxChunkSize = getMaxChunksSize(size)
 		// Limit the computed chunk count to the maximum supported by chunked upload v2.
 		const chunks = Math.min(maxChunkSize > 0 ? Math.ceil(size / maxChunkSize) : 1, 10000)
 
 		this._source = source
-		this._isChunked = chunked && maxChunkSize > 0 && chunks > 1
+		this._isChunked = chunked && maxChunkSize > 0 && (size > maxChunkSize || (managePhase && size === maxChunkSize))
 		// Non-chunked uploads are tracked as a single logical chunk.
 		this._chunks = this._isChunked ? chunks : 1
 		this._size = size
@@ -129,9 +134,7 @@ export class Upload {
 		const clampedLength = Math.min(Math.max(length, 0), this._size)
 
 		if (clampedLength >= this._size) {
-			this._status = this._isChunked
-				? Status.ASSEMBLING
-				: Status.FINISHED
+			this._status = this._managePhase ? Status.UPLOADING : (this._isChunked ? Status.ASSEMBLING : Status.FINISHED)
 			this._uploaded = this._size
 			return
 		}
@@ -167,6 +170,9 @@ export class Upload {
 	 * Abort any ongoing requests linked to this upload and mark it as cancelled.
 	 */
 	cancel(): void {
+		if (this._status >= Status.ASSEMBLING) {
+			return
+		}
 		this._controller.abort()
 		this._status = Status.CANCELLED
 	}

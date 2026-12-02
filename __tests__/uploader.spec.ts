@@ -191,6 +191,9 @@ describe('Uploader', () => {
 				expect.any(String),
 				file,
 				initialRoot,
+				undefined,
+				expect.any(Function),
+				{ batchId: expect.any(String), path: 'file.txt' },
 			)
 		})
 
@@ -200,6 +203,7 @@ describe('Uploader', () => {
 			let putUrls: string[]
 			let mkcolStatus: number
 			let hangMkcol: boolean
+			let isCollection: boolean
 
 			/**
 			 * Create an uploader with the given (decoded) root
@@ -230,9 +234,15 @@ describe('Uploader', () => {
 				putUrls = []
 				mkcolStatus = 201
 				hangMkcol = false
+				isCollection = true
 				// davGetClient() patches webdav to call the global fetch
 				vi.stubGlobal('fetch', vi.fn(async (url: string, options: { method: string, signal?: AbortSignal }) => {
-					if (options.method === 'MKCOL') {
+					if (options.method === 'PROPFIND') {
+                        const type = isCollection ? '<d:collection/>' : ''
+                        const xml = '<d:multistatus xmlns:d="DAV:"><d:response><d:href>/picked</d:href><d:propstat><d:prop><d:resourcetype>' + type + '</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>'
+                        return new Response(xml, { status: 207, headers: { 'Content-Type': 'application/xml' } })
+                    }
+                    if (options.method === 'MKCOL') {
 						mkcolUrls.push(url)
 						if (hangMkcol) {
 							await new Promise((_resolve, reject) => {
@@ -354,6 +364,19 @@ describe('Uploader', () => {
 				expect(uploads).toHaveLength(2)
 			})
 
+			test('an existing file blocks only descendants of that directory', async () => {
+				mkcolStatus = 405
+				isCollection = false
+				const uploader = uploaderFor(base)
+				const states = new Map<string, string>()
+				uploader.eta.addEventListener('upload-batch-entry', ({ detail }) => states.set(detail.path, detail.status))
+				await expect(uploader.batchUpload('/', [fileAt('picked/file.txt'), new File(['ok'], 'sibling')])).rejects.toBeInstanceOf(AggregateError)
+				expect(states.get('picked')).toBe('failed')
+				expect(states.get('picked/file.txt')).toBe('blocked')
+				expect(states.get('sibling')).toBe('finished')
+				expect(putUrls).toEqual([base + '/sibling'])
+			})
+
 			test('cancelling mid-batch rejects (p-cancelable CancelError) and uploads nothing', async () => {
 				hangMkcol = true
 				const batch = uploaderFor(`${base}/#test`).batchUpload('/', [fileAt('picked/file.txt')])
@@ -443,6 +466,56 @@ describe('Uploader', () => {
 			expect(error).not.toBeInstanceOf(UploadCancelledError)
 			expect(upload.status).toBe(UploadStatus.FAILED)
 			expect(upload.response?.status).toBe(507)
+		})
+
+		test('cleans the exact workspace when its creation response was lost', async () => {
+			vi.mocked(getMaxChunksSize).mockReturnValue(2)
+			const lost = new AxiosError('connection closed', AxiosError.ERR_NETWORK)
+			const request = vi.spyOn(axios, 'request').mockImplementation(async (config) => {
+				if (config.method === 'MKCOL') throw lost
+				return {} as never
+			})
+			const { error } = await uploadAndWait(new File(['bytes'], 'file.txt'))
+			expect(error).toBe(lost)
+			const configs = request.mock.calls.map(([config]) => config)
+			expect(configs.map(({ method }) => method)).toEqual(['MKCOL', 'DELETE'])
+			expect(configs[1].url).toBe(configs[0].url)
+		})
+
+		test('cancelling a paused upload sends no requests', async () => {
+			vi.mocked(getMaxChunksSize).mockReturnValue(2)
+			const request = vi.spyOn(axios, 'request').mockResolvedValue({} as never)
+			const uploader = new Uploader()
+			uploader.pause()
+			const pending = uploader.upload('/paused', new File(['contents'], 'file.txt'))
+			pending.cancel()
+			await expect(pending).rejects.toBeInstanceOf(UploadCancelledError)
+			uploader.start()
+			expect(request).not.toHaveBeenCalled()
+		})
+
+		test('cancelling during assembly waits for the server and preserves its successful result', async () => {
+			vi.mocked(getMaxChunksSize).mockReturnValue(2)
+			const entered = Promise.withResolvers<void>()
+			const reply = Promise.withResolvers<void>()
+			const request = vi.spyOn(axios, 'request').mockImplementation(async (config) => {
+				if (config.method === 'MOVE') {
+					entered.resolve()
+					await reply.promise
+				}
+				return {} as never
+			})
+			const uploader = new Uploader()
+			const pending = uploader.upload('/target', new File(['exact'], 'file.txt'))
+			await entered.promise
+			const active = uploader.queue[0]
+			active.cancel()
+			pending.cancel()
+			expect(active.status).toBe(UploadStatus.ASSEMBLING)
+			expect(active.signal.aborted).toBe(false)
+			reply.resolve()
+			await expect(pending).resolves.toMatchObject({ status: UploadStatus.FINISHED, uploaded: 5 })
+			expect(request.mock.calls.map(([config]) => config.method)).toEqual(['MKCOL', 'PUT', 'PUT', 'PUT', 'MOVE'])
 		})
 
 		test('chunked upload fails with the response if the upload workspace cannot be created', async () => {

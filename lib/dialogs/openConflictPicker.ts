@@ -7,6 +7,7 @@ import type { Node } from '@nextcloud/files'
 import type { AsyncComponent } from 'vue'
 
 import Vue, { defineAsyncComponent } from 'vue'
+import { UploadCancelledError } from '../errors/UploadCancelledError.ts'
 
 export type ConflictResolutionResult<T extends File|FileSystemEntry|Node> = {
     selected: T[],
@@ -19,6 +20,8 @@ export interface ConflictPickerOptions {
      * You still need to call this function for each directory separately.
      */
     recursive?: boolean
+	/** Other incoming names that a generated conflict name must avoid. */
+	reservedNames?: string[]
 }
 
 /**
@@ -45,6 +48,7 @@ export async function openConflictPicker<T extends File|FileSystemEntry|Node>(
 					conflicts,
 					content,
 					recursiveUpload: options?.recursive === true,
+					reservedNames: options?.reservedNames,
 				},
 				on: {
 					submit(results: ConflictResolutionResult<T>) {
@@ -57,7 +61,7 @@ export async function openConflictPicker<T extends File|FileSystemEntry|Node>(
 					},
 					cancel(error?: Error) {
 						// Reject the promise
-						reject(error ?? new Error('Canceled'))
+						reject(error ?? new UploadCancelledError())
 
 						// Destroy the component
 						picker.$destroy()

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+export type { UploadBatchEntry, UploadBatchStatus } from './uploader/batch.ts'
 export type { Eta, EtaEventsMap } from './uploader/index.ts'
 export type { IDirectory, Directory } from './utils/fileTree.ts'
 

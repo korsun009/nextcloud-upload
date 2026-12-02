@@ -4,6 +4,7 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { UploadCancelledError } from '../../lib/errors/UploadCancelledError.ts'
 import { uploadConflictHandler } from '../../lib/dialogs/utils/uploadConflictHandler.ts'
 import { InvalidFilenameError, InvalidFilenameErrorReason, File as NcFile } from '@nextcloud/files'
 
@@ -34,6 +35,23 @@ describe('uploadConflictHandler', () => {
 	beforeEach(() => {
 		vi.resetAllMocks()
 		callback.mockRestore()
+	})
+
+	it('preserves listing failures and allows a missing new subdirectory', async () => {
+		const denied = Object.assign(new Error('permission denied'), { status: 403 })
+		callback.mockRejectedValueOnce(denied)
+		await expect(handler([file1], 'shared')).rejects.toBe(denied)
+		callback.mockRejectedValueOnce({ response: { status: 404 } })
+		await expect(handler([file1], 'new')).resolves.toEqual([file1])
+	})
+
+	it('distinguishes a dismissed conflict dialog from a failed dialog', async () => {
+		callback.mockResolvedValue([ncFile1])
+		openConflictPicker.mockRejectedValueOnce(new UploadCancelledError())
+		await expect(handler([file1], '/')).resolves.toBe(false)
+		const error = new Error('failed to load the dialog')
+		openConflictPicker.mockRejectedValueOnce(error)
+		await expect(handler([file1], '/')).rejects.toBe(error)
 	})
 
 	it('no conflicts on single file', async () => {
@@ -98,6 +116,31 @@ describe('uploadConflictHandler', () => {
 		expect(callback).toBeCalledWith('/')
 
 		expect(result).toEqual([renamedFile, file2])
+	})
+
+	it('reserves non-conflicting incoming names when keeping both versions', async () => {
+		const sibling = new File([], 'image (1).jpg')
+		callback.mockResolvedValueOnce([ncFile1])
+		openConflictPicker.mockResolvedValueOnce({ selected: [file1], renamed: [] })
+		await handler([file1, sibling], '/')
+		expect(openConflictPicker).toHaveBeenCalledWith('/', [file1], [ncFile1], {
+			recursive: true, reservedNames: ['image.jpg', 'image (1).jpg'],
+		})
+	})
+
+	it('reserves existing and newly assigned names during invalid-name correction', async () => {
+		const invalid = [new File([], '#a.jpg'), new File([], '#b.jpg')]
+		const taken = new File([], 'image (1).jpg')
+		callback.mockResolvedValueOnce([ncFile1])
+		validateFilename.mockImplementation((filename) => {
+			if (String(filename).startsWith('#')) {
+				throw new InvalidFilenameError({ filename: String(filename), reason: InvalidFilenameErrorReason.Character, segment: '#' })
+			}
+			return true
+		})
+		showInvalidFilenameDialog.mockResolvedValue('image.jpg')
+		const result = await handler([...invalid, taken], '/')
+		expect(result && result.map(({ name }) => name)).toEqual(['image (2).jpg', 'image (3).jpg', 'image (1).jpg'])
 	})
 
 	it('invalid filename - skip', async () => {

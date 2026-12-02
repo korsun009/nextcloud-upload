@@ -2,10 +2,43 @@
  * SPDX-FileCopyrightText: 2024 Nextcloud GmbH and Nextcloud contributors
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi, afterEach } from 'vitest'
 import { Directory } from '../../lib/utils/fileTree.ts'
 
 describe('file tree utils', () => {
+	afterEach(() => vi.unstubAllGlobals())
+
+	it.each([false, true])('reads all directory pages and keeps previously discovered siblings on a later error (%s)', async (failLastPage) => {
+		const lastPageError = new Error('device disconnected')
+		const pages = [Array.from({ length: 100 }, (_, index) => new File([], String(index))), [new File([], 'last.txt')]]
+		const readEntries = vi.fn((resolve, reject) => {
+			if (pages.length) resolve(pages.shift())
+			else if (failLastPage) reject(lastPageError)
+			else resolve([])
+		})
+		class DirectoryEntry {
+			isDirectory = true
+			isFile = false
+			fullPath = '/picked'
+			name = 'picked'
+			createReader() { return { readEntries } }
+		}
+		const onReadError = vi.fn()
+		const root = new Directory('')
+		await root.addChildren([new DirectoryEntry() as unknown as FileSystemDirectoryEntry, new File([], 'sibling')], onReadError)
+		const picked = root.getChild('picked') as Directory
+		expect(readEntries).toHaveBeenCalledTimes(3)
+		expect(picked.children).toHaveLength(101)
+		expect(picked.getChild('last.txt')).toBeInstanceOf(File)
+		expect(root.getChild('sibling')).toBeInstanceOf(File)
+		if (failLastPage) {
+			expect(onReadError).toHaveBeenCalledWith('picked', expect.any(DirectoryEntry), lastPageError)
+			expect(picked.readError).toBe(lastPageError)
+		} else {
+			expect(onReadError).not.toHaveBeenCalled()
+		}
+	})
+
 	it('Can create a directory', () => {
 		const dir = new Directory('base')
 		// expected no exception

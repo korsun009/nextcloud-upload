@@ -5,34 +5,90 @@
 import type { AxiosError, AxiosResponse } from 'axios'
 import type { WebDAVClient } from 'webdav'
 import type { IDirectory } from '../utils/fileTree.ts'
+import type { UploadBatchEntry, UploadBatchStatus, UploadProgress } from './batch.ts'
 
 import { getCurrentUser } from '@nextcloud/auth'
-import { FileType, Folder, Permission, davGetClient, davRemoteURL, davRootPath } from '@nextcloud/files'
-import { encodePath, normalize } from '@nextcloud/paths'
-import { getCapabilities } from '@nextcloud/capabilities'
-
 import axios, { isCancel } from '@nextcloud/axios'
-import PCancelable from 'p-cancelable'
+import { getCapabilities } from '@nextcloud/capabilities'
+import { davGetClient, davRemoteURL, davRootPath, FileType, Folder, Permission } from '@nextcloud/files'
+import { encodePath, normalize } from '@nextcloud/paths'
+import PCancelable, { CancelError } from 'p-cancelable'
 import PQueue from 'p-queue'
-
 import { UploadCancelledError } from '../errors/UploadCancelledError.ts'
-import { getChunk, initChunkWorkspace, uploadData } from '../utils/upload.ts'
+import { Upload, Status as UploadStatus } from '../upload.ts'
 import { getMaxChunksSize } from '../utils/config.ts'
-import { Status as UploadStatus, Upload } from '../upload.ts'
 import { isFileSystemFileEntry } from '../utils/filesystem.ts'
 import { Directory } from '../utils/fileTree.ts'
 import { t } from '../utils/l10n.ts'
 import logger from '../utils/logger.ts'
+import { getChunk, getChunkWorkspaceUrl, initChunkWorkspace, uploadData } from '../utils/upload.ts'
+import { joinUploadPath, newUploadId, waitForUploadValue } from '../utils/uploadBatch.ts'
 import { Eta } from './eta.ts'
+
+type BatchNode = File | FileSystemEntry | IDirectory
+type ConflictHandler = (files: (File | IDirectory)[], path: string) => Promise<(File | IDirectory)[] | false>
+type Publish = (path: string, node: BatchNode, status: UploadBatchStatus, progress?: Partial<UploadProgress>) => void
+interface Batch {
+	batchId: string
+	root: string
+	abort: AbortController
+	publish: Publish
+	publishTree: Publish
+	errors: unknown[]
+	results: Upload[]
+}
+/**
+ * Read errors from both Axios and the WebDAV client.
+ *
+ * @param error Error reported by the DAV request or upload.
+ */
+function uploadHttpStatus(error: unknown): number | undefined {
+	return (error as AxiosError | undefined)?.response?.status ?? (error as AxiosError | undefined)?.status
+}
+/**
+ * Recognize explicit cancellation from each public upload entry point.
+ *
+ * @param error Error reported by the DAV request or upload.
+ */
+function isUploadCancellation(error: unknown): boolean {
+	return isCancel(error) || error instanceof UploadCancelledError || error instanceof CancelError || (error instanceof Error && error.name === 'AbortError')
+}
+/**
+ * Describe component and backend errors for batch entries.
+ *
+ * @param error Error reported by the DAV request or upload.
+ */
+function uploadErrorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : (typeof error === 'string' ? error : t('Failed to upload the file'))
+}
+/**
+ * Cancel queued work promptly and let an active request settle before cleaning up its workspace.
+ *
+ * @param queue The shared request queue.
+ * @param signal Aborts pending reads or queued work.
+ * @param request Starts the request once scheduled.
+ */
+function enqueueUploadRequest<T>(queue: PQueue, signal: AbortSignal, request: () => Promise<T>) {
+	signal.throwIfAborted()
+	const queued = new AbortController()
+	const cancelQueued = () => queued.abort(signal.reason)
+	const detach = () => signal.removeEventListener('abort', cancelQueued)
+	signal.addEventListener('abort', cancelQueued, { once: true })
+	return queue.add(() => {
+		// Once scheduled, the request owns its signal and must finish settling before cleanup.
+		detach()
+		signal.throwIfAborted()
+		return request()
+	}, { signal: queued.signal }).finally(detach)
+}
 
 export enum UploaderStatus {
 	IDLE = 0,
 	UPLOADING = 1,
-	PAUSED = 2
+	PAUSED = 2,
 }
 
 export class Uploader {
-
 	// Initialized via setter in the constructor
 	private _destinationFolder!: Folder
 	private _isPublic: boolean
@@ -57,8 +113,8 @@ export class Uploader {
 	/**
 	 * Initialize uploader
 	 *
-	 * @param {boolean} isPublic are we in public mode ?
-	 * @param {Folder} destinationFolder the context folder to operate, relative to the root folder
+	 * @param isPublic are we in public mode ?
+	 * @param destinationFolder the context folder to operate, relative to the root folder
 	 */
 	constructor(
 		isPublic = false,
@@ -134,6 +190,7 @@ export class Uploader {
 
 	/**
 	 * Set a custom header
+	 *
 	 * @param name The header to set
 	 * @param value The string value
 	 */
@@ -143,6 +200,7 @@ export class Uploader {
 
 	/**
 	 * Unset a custom header
+	 *
 	 * @param name The header to unset
 	 */
 	deleteCustomHeader(name: string): void {
@@ -214,9 +272,9 @@ export class Uploader {
 	}
 
 	private updateStats() {
-		const size = this._uploadQueue.map(upload => upload.size)
+		const size = this._uploadQueue.map((upload) => upload.size)
 			.reduce((partialSum, a) => partialSum + a, 0)
-		const uploaded = this._uploadQueue.map(upload => upload.uploaded)
+		const uploaded = this._uploadQueue.map((upload) => upload.uploaded)
 			.reduce((partialSum, a) => partialSum + a, 0)
 
 		this._eta.update(uploaded, size)
@@ -225,12 +283,11 @@ export class Uploader {
 
 		// If already paused keep it that way
 		if (this._queueStatus !== UploaderStatus.PAUSED) {
-			const pending = this._uploadQueue.find(({ status }) =>
-				[
-					UploadStatus.INITIALIZED,
-					UploadStatus.UPLOADING,
-					UploadStatus.ASSEMBLING,
-				].includes(status))
+			const pending = this._uploadQueue.find(({ status }) => [
+				UploadStatus.INITIALIZED,
+				UploadStatus.UPLOADING,
+				UploadStatus.ASSEMBLING,
+			].includes(status))
 			if (this._jobQueue.size > 0 || pending) {
 				this._queueStatus = UploaderStatus.UPLOADING
 			} else {
@@ -244,8 +301,13 @@ export class Uploader {
 		this._notifiers.push(notifier)
 	}
 
+	removeNotifier(notifier: (upload: Upload) => void): void {
+		this._notifiers = this._notifiers.filter((registered) => registered !== notifier)
+	}
+
 	/**
 	 * Notify listeners of the upload completion
+	 *
 	 * @param upload The upload that finished
 	 */
 	private _notifyAll(upload: Upload): void {
@@ -260,9 +322,10 @@ export class Uploader {
 
 	/**
 	 * Uploads multiple files or folders while preserving the relative path (if available)
-	 * @param {string} destination The destination path relative to the root folder. e.g. /foo/bar (a file "a.txt" will be uploaded then to "/foo/bar/a.txt")
-	 * @param {Array<File|FileSystemEntry>} files The files and/or folders to upload
-	 * @param {Function} callback Callback that receives the nodes in the current folder and the current path to allow resolving conflicts, all nodes that are returned will be uploaded (if a folder does not exist it will be created)
+	 *
+	 * @param destination The destination path relative to the root folder. e.g. /foo/bar (a file "a.txt" will be uploaded then to "/foo/bar/a.txt")
+	 * @param filesToUpload Files and folders selected for transfer.
+	 * @param callback Callback that receives the nodes in the current folder and the current path to allow resolving conflicts, all nodes that are returned will be uploaded (if a folder does not exist it will be created)
 	 * @return Cancelable promise that resolves to an array of uploads
 	 *
 	 * @example
@@ -289,469 +352,454 @@ export class Uploader {
 	 * }
 	 * ```
 	 */
-	batchUpload(
-		destination: string,
-		files: (File|FileSystemEntry)[],
-		callback?: (nodes: Array<File|IDirectory>, currentPath: string) => Promise<Array<File|IDirectory>|false>,
-	): PCancelable<Upload[]> {
-		if (!callback) {
-			callback = async (files: Array<File|Directory>) => files
-		}
-
-		return new PCancelable(async (resolve, reject, onCancel) => {
-			// `getUploader()` returns a shared uploader instance whose destination
-			// can change while this batch awaits conflict resolution or queued work.
-			// Keep this batch bound to the root that was active when it started.
-			const root = this.root
-			const rootFolder = new Directory('')
-			await rootFolder.addChildren(files)
-			// create a meta upload to ensure all ongoing child requests are listed
-			const target = `${root.replace(/\/$/, '')}/${destination.replace(/^\//, '')}`
-			const upload = new Upload(target, false, 0, rootFolder)
-			upload.status = UploadStatus.UPLOADING
-			this._uploadQueue.push(upload)
-
-			logger.debug('Starting new batch upload', { target })
-			try {
-				// setup client with the encoded root (like `upload`), as `#` or `?` would otherwise
-				// start the URL fragment / query; the client encodes the relative folder paths itself
-				const { origin } = new URL(root)
-				const client = davGetClient(origin + encodePath(root.slice(origin.length)), this._customHeaders)
-				// Create the promise for the virtual root directory
-				const promise = this.uploadDirectory(destination, rootFolder, callback, client, root)
-				// Make sure to cancel it when requested
-				onCancel(() => promise.cancel())
-				// await the uploads and resolve with "finished" status
-				const uploads = await promise
-				upload.status = UploadStatus.FINISHED
-				resolve(uploads)
-			} catch (error) {
-				if (isCancel(error) || error instanceof UploadCancelledError) {
-					logger.info('Upload cancelled by user', { error })
-					upload.status = UploadStatus.CANCELLED
-					reject(new UploadCancelledError(error))
-				} else {
-					logger.error('Error in batch upload', { error })
-					upload.status = UploadStatus.FAILED
-					reject(error)
-				}
-			} finally {
-				// Upload queue is cleared when all the uploading jobs are done
-				// Meta upload unlike real uploading does not create a job
-				// Removing it manually here to make sure it is remove even when no uploading happened and there was nothing to finish
-				this._uploadQueue.splice(this._uploadQueue.indexOf(upload), 1)
-				this._notifyAll(upload)
-				this.updateStats()
+	batchUpload(destination: string, filesToUpload: (File | FileSystemEntry)[], callback: ConflictHandler = async (nodes) => nodes): PCancelable<Upload[]> {
+		const root = this.root
+		const target = `${root.replace(/\/$/, '')}/${destination.replace(/^\//, '')}`
+		const batchId = newUploadId()
+		const abort = new AbortController()
+		const results: Upload[] = []
+		const errors: unknown[] = []
+		const entries = new Map<string, UploadBatchEntry>()
+		const publish: Publish = (path, node, status, progress = {}) => {
+			if (!path) {
+				return
 			}
+			const previous = entries.get(path)
+			if (status === 'queued' && previous) {
+				return
+			}
+			const directory = node instanceof Directory || ('isDirectory' in node && node.isDirectory)
+			const detail: UploadBatchEntry = {
+				batchId,
+				path,
+				destination: target,
+				kind: directory ? 'directory' : 'file',
+				size: !directory && 'size' in node ? node.size : 0,
+				uploaded: previous?.uploaded ?? 0,
+				...progress,
+				status,
+			}
+			if (previous?.status === status && previous?.uploaded === detail.uploaded && previous?.error === detail.error) {
+				return
+			}
+			entries.set(path, detail)
+			this.eta.dispatchEvent(new CustomEvent('upload-batch-entry', { detail }))
+		}
+		const publishTree: Publish = (path, node, status, progress) => {
+			publish(path, node, status, progress)
+			if (node instanceof Directory) {
+				for (const child of node.children) {
+					publishTree(joinUploadPath(path, child.name), child, status, progress)
+				}
+			}
+		}
+		return new PCancelable((resolve, reject, onCancel) => {
+			onCancel.shouldReject = false
+			onCancel(() => abort.abort(new CancelError()))
+			const rootFolder = new Directory('')
+			const batchUpload = new Upload(target, false, 0, rootFolder)
+			this._uploadQueue.push(batchUpload)
+			batchUpload.signal.addEventListener('abort', () => abort.abort(new UploadCancelledError()), { once: true })
+			const batch = { batchId, root, abort, publish, publishTree, errors, results }
+			const run = async () => {
+				for (const file of filesToUpload) {
+					publish(joinUploadPath('', ('webkitRelativePath' in file && file.webkitRelativePath) || file.name), file, 'queued')
+				}
+				try {
+					await rootFolder.addChildren(filesToUpload, (path, node, error) => {
+						errors.push(error)
+						publish(path, node, 'failed', { error: uploadErrorMessage(error) })
+					}, abort.signal)
+				} finally {
+					publishTree('', rootFolder, 'queued')
+				}
+				batchUpload.status = UploadStatus.UPLOADING
+				const { origin } = new URL(root)
+				const client = davGetClient(origin + encodePath(root.slice(origin.length)), this.customHeaders)
+				await this.uploadDirectory(destination, '', rootFolder, callback, client, batch)
+				if (abort.signal.aborted) {
+					throw abort.signal.reason
+				}
+				if (errors.length > 0) {
+					throw new AggregateError(errors, t('Failed to upload the file'))
+				}
+				batchUpload.status = UploadStatus.FINISHED
+			}
+			const settle = async () => {
+				try {
+					await run()
+					resolve(results)
+				} catch (error) {
+					const cancelled = isUploadCancellation(error)
+					batchUpload.status = cancelled ? UploadStatus.CANCELLED : UploadStatus.FAILED
+					for (const entry of entries.values()) {
+						if (entry.status === 'queued') {
+							const detail = { ...entry, status: cancelled ? 'cancelled' : 'blocked' }
+							this.eta.dispatchEvent(new CustomEvent('upload-batch-entry', { detail }))
+						}
+					}
+					reject(error)
+				} finally {
+					this.finishUploadBatch(batchUpload)
+					this._notifyAll(batchUpload)
+					this.eta.dispatchEvent(new CustomEvent('upload-batch-complete', { detail: { batchId } }))
+				}
+			}
+			void settle()
 		})
 	}
 
-	/**
-	 * Helper to create a directory wrapped inside an Upload class
-	 * @param destination Destination where to create the directory
-	 * @param directory The directory to create
-	 * @param client The cached WebDAV client
-	 */
-	private createDirectory(destination: string, directory: Directory, client: WebDAVClient, root: string): PCancelable<Upload> {
-		const folderPath = normalize(`${destination}/${directory.name}`).replace(/\/$/, '')
-		const rootPath = `${root.replace(/\/$/, '')}/${folderPath.replace(/^\//, '')}`
-
-		if (!directory.name) {
-			throw new Error('Can not create empty directory')
-		}
-
-		// Add a new upload to the upload queue
-		const currentUpload: Upload = new Upload(rootPath, false, 0, directory)
+	private async createDirectory(folderPath: string, directory: Directory, client: WebDAVClient, batch: Batch) {
+		const rootPath = `${batch.root.replace(/\/$/, '')}/${folderPath.replace(/^\//, '')}`
+		const currentUpload = new Upload(rootPath, false, 0, directory)
 		this._uploadQueue.push(currentUpload)
-
-		// Return the cancelable promise
-		return new PCancelable(async (resolve, reject, onCancel) => {
-			const abort = new AbortController()
-			onCancel(() => abort.abort())
-			currentUpload.signal.addEventListener('abort', () => reject(t('Upload has been cancelled')))
-
-			// Add the request to the job queue -> wait for finish to resolve the promise
-			await this._jobQueue.add(async () => {
+		const signal = AbortSignal.any([batch.abort.signal, currentUpload.signal])
+		try {
+			await enqueueUploadRequest(this._jobQueue, signal, async () => {
 				currentUpload.status = UploadStatus.UPLOADING
 				try {
-					await client.createDirectory(folderPath, { signal: abort.signal })
-					resolve(currentUpload)
+					await client.createDirectory(folderPath, { signal })
 				} catch (error) {
-					if (isCancel(error) || error instanceof UploadCancelledError) {
-						currentUpload.status = UploadStatus.CANCELLED
-						reject(new UploadCancelledError(error))
-					} else if (error && typeof error === 'object' && 'status' in error && error.status === 405) {
-						// Directory already exists, so just write into it and ignore the error
-						logger.debug('Directory already exists, writing into it', { directory: directory.name })
-						currentUpload.status = UploadStatus.FINISHED
-						resolve(currentUpload)
-					} else {
-						// Another error happened, so abort uploading the directory
-						currentUpload.status = UploadStatus.FAILED
-						reject(error)
+					if (uploadHttpStatus(error) !== 405) {
+						throw error
 					}
-				} finally {
-					// Update statistics
-					this._notifyAll(currentUpload)
-					this.updateStats()
+					// MKCOL also fails if a file occupies the requested name.
+					const stat = await client.stat(folderPath, { signal })
+					if (('data' in stat ? stat.data : stat).type !== 'directory') {
+						throw error
+					}
 				}
 			})
-		})
+			currentUpload.status = UploadStatus.FINISHED
+			return currentUpload
+		} catch (error) {
+			currentUpload.status = signal.aborted || isUploadCancellation(error) ? UploadStatus.CANCELLED : UploadStatus.FAILED
+			throw error
+		} finally {
+			this._notifyAll(currentUpload)
+			this.updateStats()
+		}
 	}
 
-	// Helper for uploading directories (recursively)
-	private uploadDirectory(
-		destination: string,
-		directory: Directory,
-		callback: (nodes: Array<File|Directory>, currentPath: string) => Promise<Array<File|Directory>|false>,
-		// client as parameter to cache it for performance
-		client: WebDAVClient,
-		// Captured by batchUpload so recursive work cannot read a later destination.
-		root: string,
-	): PCancelable<Upload[]> {
+	private async uploadDirectory(destination: string, relativePath: string, directory: Directory, callback: ConflictHandler, client: WebDAVClient, batch: Batch): Promise<void> {
 		const folderPath = normalize(`${destination}/${directory.name}`).replace(/\/$/, '')
-
-		return new PCancelable(async (resolve, reject, onCancel) => {
-			const abort = new AbortController()
-			onCancel(() => abort.abort())
-
-			// Let the user handle conflicts
-			const selectedForUpload = await callback(directory.children, folderPath)
+		const signal = batch.abort.signal
+		const children = directory.children.map((node) => ({ path: joinUploadPath(relativePath, node.name), node }))
+		let selectedForUpload
+		try {
+			signal.throwIfAborted()
+			// Calling the callback may open an interactive conflict dialog.
+			selectedForUpload = await waitForUploadValue(callback(directory.children, folderPath), signal)
 			if (selectedForUpload === false) {
-				logger.debug('Upload canceled by user', { directory })
-				reject(new UploadCancelledError('Conflict resolution cancelled by user'))
-				return
-			} else if (selectedForUpload.length === 0 && directory.children.length > 0) {
-				logger.debug('Skipping directory, as all files were skipped by user', { directory })
-				resolve([])
+				batch.abort.abort(new UploadCancelledError())
+				throw signal.reason
+			}
+			signal.throwIfAborted()
+		} catch (error) {
+			const status = signal.aborted || isUploadCancellation(error) ? 'cancelled' : 'failed'
+			if (status === 'failed') {
+				batch.errors.push(error)
+			}
+			batch.publish(relativePath, directory, status, { error: uploadErrorMessage(error) })
+			for (const { path, node } of children) {
+				batch.publishTree(path, node, status === 'cancelled' ? 'cancelled' : 'blocked')
+			}
+			return
+		}
+		const selectedPaths = new Set(selectedForUpload.map((node) => joinUploadPath(relativePath, node.name)))
+		for (const { path, node } of children) {
+			if (!selectedPaths.has(path)) {
+				batch.publishTree(path, node, 'skipped')
+			}
+		}
+		if (selectedForUpload.length === 0 && children.length > 0) {
+			if (!directory.readError) {
+				batch.publish(relativePath, directory, 'skipped')
+			}
+			return
+		}
+		if (directory.name) {
+			try {
+				if (!directory.readError) {
+					batch.publish(relativePath, directory, 'uploading')
+				}
+				batch.results.push(await this.createDirectory(folderPath, directory, client, batch))
+				if (!directory.readError) {
+					batch.publish(relativePath, directory, 'finished')
+				}
+			} catch (error) {
+				const status = signal.aborted || isUploadCancellation(error) ? 'cancelled' : 'failed'
+				if (status === 'failed') {
+					batch.errors.push(error)
+				}
+				batch.publish(relativePath, directory, status, { error: uploadErrorMessage(error) })
+				for (const node of selectedForUpload) {
+					batch.publishTree(joinUploadPath(relativePath, node.name), node, status === 'cancelled' ? 'cancelled' : 'blocked')
+				}
 				return
 			}
-
-			const directories: PCancelable<Upload[]>[] = []
-			const uploads: PCancelable<Upload>[] = []
-			// Setup abort controller to cancel all child requests
-			abort.signal.addEventListener('abort', () => {
-				directories.forEach((upload) => upload.cancel())
-				uploads.forEach((upload) => upload.cancel())
-			})
-
-			logger.debug('Start directory upload', { directory })
+		}
+		const childrenResults = await Promise.allSettled(selectedForUpload.map(async (node) => {
+			const path = joinUploadPath(relativePath, node.name)
+			batch.publishTree(path, node, 'queued')
+			if (signal.aborted) {
+				batch.publishTree(path, node, 'cancelled')
+				return
+			}
+			if (node instanceof Directory) {
+				await this.uploadDirectory(folderPath, path, node, callback, client, batch)
+				return
+			}
 			try {
-				if (directory.name) {
-					// If not the virtual root we need to create the directory first before uploading
-					// Make sure the promise is listed in the final result
-					uploads.push(this.createDirectory(destination, directory, client, root) as PCancelable<Upload>)
-					// Ensure the directory is created before uploading / creating children
-					await uploads.at(-1)
+				const upload = this.upload(joinUploadPath(folderPath, node.name), node, batch.root, undefined, ({ status, ...progress }) => {
+					batch.publish(path, node, status, progress)
+				}, { batchId: batch.batchId, path })
+				const cancel = () => upload.cancel()
+				signal.addEventListener('abort', cancel, { once: true })
+				try {
+					batch.results.push(await upload)
+				} finally {
+					signal.removeEventListener('abort', cancel)
 				}
-
-				for (const node of selectedForUpload) {
-					if (node instanceof Directory) {
-						directories.push(this.uploadDirectory(folderPath, node, callback, client, root))
-					} else {
-						uploads.push(this.upload(`${folderPath}/${node.name}`, node, root))
-					}
+			} catch (error) {
+				const cancelled = isUploadCancellation(error)
+				if (!cancelled) {
+					batch.errors.push(error)
 				}
+				batch.publish(path, node, cancelled ? 'cancelled' : 'failed', { error: uploadErrorMessage(error) })
+			}
+		}))
+		for (const result of childrenResults) {
+			if (result.status === 'rejected') {
+				batch.errors.push(result.reason)
+			}
+		}
+	}
 
-				const resolvedUploads = await Promise.all(uploads)
-				const resolvedDirectoryUploads = await Promise.all(directories)
-				resolve([resolvedUploads, ...resolvedDirectoryUploads].flat())
-			} catch (e) {
-				// Ensure a failure cancels all other requests
-				abort.abort(e)
-				reject(e)
+	private finishUploadBatch(marker: Upload) {
+		const index = this._uploadQueue.indexOf(marker)
+		if (index >= 0) {
+			this._uploadQueue.splice(index, 1)
+		}
+		this.updateStats()
+		this.resetWhenIdle()
+	}
+
+	private resetWhenIdle() {
+		void this._jobQueue.onIdle().then(() => {
+			if (this._jobQueue.pending === 0 && this._jobQueue.size === 0 && !this._uploadQueue.some((upload) => upload.status < UploadStatus.FINISHED)) {
+				this.reset()
 			}
 		})
 	}
 
 	/**
 	 * Upload a file to the given path
-	 * @param {string} destination the destination path relative to the root folder. e.g. /foo/bar.txt
-	 * @param {File|FileSystemFileEntry} fileHandle the file to upload
-	 * @param {string} root the root folder to upload to
+	 *
+	 * @param destination the destination path relative to the root folder. e.g. /foo/bar.txt
+	 * @param fileHandle the file to upload
+	 * @param root the root folder to upload to
 	 * @param retries number of retries
+	 * @param onProgress Receives transfer and assembly progress.
+	 * @param batchEntry Identifies this file in a batch.
 	 */
-	upload(destination: string, fileHandle: File|FileSystemFileEntry, root?: string, retries: number = 5): PCancelable<Upload> {
+	upload(destination: string, fileHandle: File | FileSystemFileEntry, root?: string, retries = 5, onProgress?: (progress: UploadProgress) => void, batchEntry?: Pick<UploadBatchEntry, 'batchId' | 'path'>): PCancelable<Upload> {
 		root = root || this.root
 		const destinationPath = `${root.replace(/\/$/, '')}/${destination.replace(/^\//, '')}`
-
-		// Get the encoded source url to this object for requests purposes
 		const { origin } = new URL(destinationPath)
 		const encodedDestinationFile = origin + encodePath(destinationPath.slice(origin.length))
-
+		const abort = new AbortController()
+		const signal = abort.signal
+		const headers = this.customHeaders
 		this.eta.resume()
-		logger.debug(`Uploading ${fileHandle.name} to ${encodedDestinationFile}`)
-
-		const promise = new PCancelable(async (resolve, reject, onCancel): Promise<Upload> => {
-			// Handle file system entries by retrieving the file handle
-			if (isFileSystemFileEntry(fileHandle)) {
-				fileHandle = await new Promise((resolve) => (fileHandle as FileSystemFileEntry).file(resolve, reject))
-			}
-			// We can cast here as we handled system entries in the if above
-			const file = fileHandle as File
-
-			// @ts-expect-error TS2339 Object has no defined properties
-			const supportsPublicChunking = getCapabilities().dav?.public_shares_chunking ?? false
-			const maxChunkSize = getMaxChunksSize('size' in file ? file.size : undefined)
-			// If manually disabled or if the file is too small
-			const disabledChunkUpload = (this._isPublic && !supportsPublicChunking)
-				|| maxChunkSize === 0
-				|| ('size' in file && file.size < maxChunkSize)
-
-			const upload = new Upload(destinationPath, !disabledChunkUpload, file.size, file)
-			this._uploadQueue.push(upload)
-			this.updateStats()
-
-			// Register cancellation caller
-			onCancel(upload.cancel)
-
-			if (!disabledChunkUpload) {
-				logger.debug('Initializing chunked upload', { file, upload })
-
-				// Let's initialize a chunk upload
-				let tempUrl: string
-				try {
-					tempUrl = await initChunkWorkspace(encodedDestinationFile, retries, this._isPublic, this._customHeaders)
-				} catch (error) {
-					if ((error as AxiosError)?.response) {
-						upload.response = (error as AxiosError).response as AxiosResponse
-					}
-
-					upload.status = UploadStatus.FAILED
-					logger.error(`Failed to initialize the chunked upload of ${file.name}`, { error, file, upload })
-					reject(t('Failed to upload the file'))
-
-					this._notifyAll(upload)
-					this.updateStats()
-					this._jobQueue.onIdle()
-						.then(() => this.reset())
-					return upload
+		return new PCancelable((resolve, reject, onCancel) => {
+			let upload: Upload
+			let tempUrl: string | undefined
+			let phase: UploadBatchStatus = 'queued'
+			onCancel.shouldReject = false
+			onCancel(() => {
+				if (phase !== 'assembling') {
+					abort.abort(new UploadCancelledError())
 				}
-
-				const chunksQueue: Array<Promise<void>> = []
-
-				// Generate chunks array
-				for (let chunk = 0; chunk < upload.chunks; chunk++) {
-					const bufferStart = chunk * maxChunkSize
-					// Don't go further than the file size
-					const bufferEnd = Math.min(bufferStart + maxChunkSize, upload.size)
-					// Make it a Promise function for better memory management
-					const blob = () => getChunk(file, bufferStart, maxChunkSize)
-
-					// Init request queue
-					const request = () => {
-						// bytes uploaded on this chunk (as upload.uploaded tracks all chunks)
-						let chunkBytes = 0
-						return uploadData(
-							`${tempUrl}/${chunk + 1}`,
-							blob,
-							{
-								signal: upload.signal,
-								destinationFile: encodedDestinationFile,
-								retries,
-								onUploadProgress: ({ bytes }) => {
-									if ([UploadStatus.ASSEMBLING, UploadStatus.CANCELLED, UploadStatus.FAILED, UploadStatus.FINISHED].includes(upload.status)) {
-										return
-									}
-
-									// Only count 90% of bytes as the request is not yet processed by server
-									// we set the remaining 10% when the request finished (server responded).
-									const progressBytes = bytes * 0.9
-									chunkBytes += progressBytes
-									upload.uploaded += progressBytes
-									this.updateStats()
-								},
-								onUploadRetry: () => {
-									if ([UploadStatus.ASSEMBLING, UploadStatus.CANCELLED, UploadStatus.FAILED, UploadStatus.FINISHED].includes(upload.status)) {
-										return
-									}
-
-									// Current try failed, so reset the stats for this chunk
-									// meaning remove the uploaded chunk bytes from stats
-									upload.uploaded -= chunkBytes
-									chunkBytes = 0
-									this.updateStats()
-								},
-								headers: {
-									...this._customHeaders,
-									...this._mtimeHeader(file),
-									'OC-Total-Length': file.size,
-									'Content-Type': 'application/octet-stream',
-								},
-							},
-						)
-							// Update upload progress on chunk completion
-							.then(() => {
-								if ([UploadStatus.ASSEMBLING, UploadStatus.CANCELLED, UploadStatus.FAILED, UploadStatus.FINISHED].includes(upload.status)) {
+			})
+			const report = (status: UploadBatchStatus, error?: unknown) => {
+				phase = status
+				try {
+					onProgress?.({ status, uploaded: upload?.uploaded ?? 0, error: error === undefined ? undefined : uploadErrorMessage(error) })
+				} catch (observerError) {
+					logger.warn('Could not notify upload observer', { error: observerError })
+				}
+			}
+			const run = async () => {
+				const file = isFileSystemFileEntry(fileHandle)
+					? await waitForUploadValue(new Promise<File>((resolveFile, rejectFile) => fileHandle.file(resolveFile, rejectFile)), signal)
+					: fileHandle
+				signal.throwIfAborted()
+				const supportsPublicChunking = (getCapabilities() as { dav?: { public_shares_chunking?: boolean } }).dav?.public_shares_chunking ?? false
+				const maxChunkSize = getMaxChunksSize(file.size)
+				const chunked = (!this._isPublic || supportsPublicChunking) && maxChunkSize > 0 && file.size >= maxChunkSize
+				upload = new Upload(destinationPath, chunked, file.size, file, true)
+				upload.batchEntry = batchEntry
+				this._uploadQueue.push(upload)
+				upload.signal.addEventListener('abort', () => {
+					if (phase !== 'assembling') {
+						abort.abort(new UploadCancelledError())
+					}
+				}, { once: true })
+				this.updateStats()
+				const fileHeaders = { ...headers, ...this._mtimeHeader(file) }
+				if (chunked) {
+					await enqueueUploadRequest(this._jobQueue, signal, () => {
+						signal.throwIfAborted()
+						report('uploading')
+						tempUrl = getChunkWorkspaceUrl(this._isPublic)
+						let uncertainRetry = false
+						return initChunkWorkspace(encodedDestinationFile, retries, this._isPublic, headers, tempUrl, signal, () => {
+							uncertainRetry = true
+						}).catch((error: unknown) => {
+							const status = uploadHttpStatus(error)
+							// A definitive rejection on the first attempt created no workspace.
+							if (!uncertainRetry && status !== undefined && ((status >= 400 && status < 500 && status !== 408) || status === 507)) {
+								tempUrl = undefined
+							}
+							throw error
+						})
+					})
+					const chunkAbort = new AbortController()
+					const chunkSignal = AbortSignal.any([signal, chunkAbort.signal])
+					const retrying = new Set<number>()
+					const chunkUploads: Promise<unknown>[] = []
+					let failure: unknown
+					for (let chunk = 0; chunk < upload.chunks; chunk++) {
+						chunkUploads.push(enqueueUploadRequest(this._jobQueue, chunkSignal, async () => {
+							chunkSignal.throwIfAborted()
+							const start = chunk * maxChunkSize
+							const length = Math.min(maxChunkSize, file.size - start)
+							let transferred = 0
+							const uploadPhase = () => retrying.size > 0 ? 'retrying' : 'uploading'
+							try {
+								await uploadData(`${tempUrl}/${chunk + 1}`, () => getChunk(file, start, maxChunkSize), {
+									signal: chunkSignal,
+									destinationFile: encodedDestinationFile,
+									retries,
+									onUploadProgress: ({ bytes }) => {
+										if (chunkSignal.aborted) {
+											return
+										}
+										retrying.delete(chunk)
+										const delta = bytes * 0.9
+										transferred += delta
+										upload.uploaded += delta
+										this.updateStats()
+										report(uploadPhase())
+									},
+									onUploadRetry: () => {
+										if (chunkSignal.aborted) {
+											return
+										}
+										retrying.add(chunk)
+										upload.uploaded -= transferred
+										transferred = 0
+										this.updateStats()
+										report('retrying')
+									},
+									headers: { ...fileHeaders, 'OC-Total-Length': file.size, 'Content-Type': 'application/octet-stream' },
+								})
+								if (chunkSignal.aborted) {
 									return
 								}
-
-								// request fully done so we uploaded the full chunk
-								// we first remove the intermediate chunkBytes from progress events
-								// and then add the real full size
-								upload.uploaded += bufferEnd - bufferStart - chunkBytes
+								retrying.delete(chunk)
+								upload.uploaded += length - transferred
 								this.updateStats()
-							})
-							.catch((error) => {
-								if (isCancel(error)) {
-									throw error
+								report(uploadPhase())
+							} catch (error) {
+								if (!chunkSignal.aborted) {
+									failure = error
+									chunkAbort.abort(error)
 								}
-
-								if (error?.response?.status === 507) {
-									logger.error('Upload failed, not enough space on the server or quota exceeded. Cancelling the remaining chunks', { error, upload })
-								} else {
-									logger.error(`Chunk ${chunk + 1} ${bufferStart} - ${bufferEnd} uploading failed`, { error, upload })
-								}
-
-								// Attach the response here, as the assembly request might only see
-								// the cancellation errors of the remaining chunks.
-								if (error?.response) {
-									upload.response = error.response
-								}
-								upload.cancel()
-								upload.status = UploadStatus.FAILED
 								throw error
-							})
+							}
+						}))
 					}
-					chunksQueue.push(this._jobQueue.add(request))
-				}
-
-				const request = async () => {
-					try {
-						// Once all chunks are sent, assemble the final file
-						await Promise.all(chunksQueue)
-
-						// Assemble the chunks
+					const results = await Promise.allSettled(chunkUploads)
+					signal.throwIfAborted()
+					const rejected = results.find((result) => result.status === 'rejected')
+					if (rejected) {
+						throw failure ?? rejected.reason
+					}
+					await enqueueUploadRequest(this._jobQueue, signal, async () => {
+						signal.throwIfAborted()
 						upload.status = UploadStatus.ASSEMBLING
 						this.updateStats()
-
-						// Send the assemble request
+						report('assembling')
 						upload.response = await axios.request({
 							method: 'MOVE',
 							url: `${tempUrl}/.file`,
-							headers: {
-								...this._customHeaders,
-								...this._mtimeHeader(file),
-								'OC-Total-Length': file.size,
-								Destination: encodedDestinationFile,
+							headers: { ...fileHeaders, 'OC-Total-Length': file.size, Destination: encodedDestinationFile },
+						})
+					})
+				} else {
+					await enqueueUploadRequest(this._jobQueue, signal, async () => {
+						signal.throwIfAborted()
+						report('uploading')
+						upload.response = await uploadData(encodedDestinationFile, () => getChunk(file, 0, file.size), {
+							signal,
+							retries,
+							onUploadProgress: ({ bytes }) => {
+								if (signal.aborted) {
+									return
+								}
+								upload.uploaded += bytes * 0.9
+								this.updateStats()
+								report('uploading')
 							},
+							onUploadRetry: () => {
+								if (signal.aborted) {
+									return
+								}
+								upload.uploaded = 0
+								this.updateStats()
+								report('retrying')
+							},
+							headers: { ...fileHeaders, 'Content-Type': file.type },
 						})
-						upload.status = UploadStatus.FINISHED
-						this.updateStats()
-
-						logger.debug(`Successfully uploaded ${file.name}`, { file, upload })
-						resolve(upload)
-					} catch (error) {
-						// A failed chunk cancels the remaining chunks, so their cancellation is not a user cancellation
-						if (upload.status !== UploadStatus.FAILED && (isCancel(error) || error instanceof UploadCancelledError)) {
-							upload.status = UploadStatus.CANCELLED
-							logger.debug('Upload cancelled by user', { error, upload })
-							reject(new UploadCancelledError(error))
-						} else {
-							// Attach response to the upload object
-							if ((error as AxiosError)?.response) {
-								upload.response = (error as AxiosError).response as AxiosResponse
-							}
-
-							upload.status = UploadStatus.FAILED
-							logger.error('Upload failed', { error, upload })
-							reject(t('Failed to assemble the chunks together'))
-						}
-						// Cleaning up temp directory
-						axios.request({
-							method: 'DELETE',
-							url: `${tempUrl}`,
-						})
-					} finally {
-						// Notify listeners of the upload completion
-						this._notifyAll(upload)
-					}
+					})
 				}
-
-				this._jobQueue.add(request)
-			} else {
-				logger.debug('Initializing regular upload', { file, upload })
-
-				// Generating upload limit
-				const blob = await getChunk(file, 0, upload.size)
-				const request = async () => {
-					try {
-						upload.response = await uploadData(
-							encodedDestinationFile,
-							blob,
-							{
-								signal: upload.signal,
-								onUploadProgress: ({ bytes }) => {
-									if ([UploadStatus.ASSEMBLING, UploadStatus.CANCELLED, UploadStatus.FAILED, UploadStatus.FINISHED].includes(upload.status)) {
-										return
-									}
-	
-									// As this is only the sent bytes not the processed ones we only count 90%.
-									// When the upload is finished (server acknowledged the upload) the remaining 10% will be correctly set.
-									upload.uploaded += bytes * 0.9
-									this.updateStats()
-								},
-								onUploadRetry: () => {
-									if ([UploadStatus.ASSEMBLING, UploadStatus.CANCELLED, UploadStatus.FAILED, UploadStatus.FINISHED].includes(upload.status)) {
-										return
-									}
-
-									upload.uploaded = 0
-									this.updateStats()
-								},
-								headers: {
-									...this._customHeaders,
-									...this._mtimeHeader(file),
-									'Content-Type': file.type,
-								},
-							},
-						)
-
-						// Update progress - now we set the uploaded size to 100% of the file size
-						upload.uploaded = upload.size
-						this.updateStats()
-
-						// Resolve
-						logger.debug(`Successfully uploaded ${file.name}`, { file, upload })
-						resolve(upload)
-					} catch (error) {
-						if (isCancel(error) || error instanceof UploadCancelledError) {
-							upload.status = UploadStatus.CANCELLED
-							logger.debug('Upload cancelled by user', { error, upload })
-							reject(new UploadCancelledError(error))
-							return
-						}
-
-						// Attach response to the upload object
+				upload.uploaded = file.size
+				upload.status = UploadStatus.FINISHED
+				report('finished')
+				return upload
+			}
+			const settle = async () => {
+				try {
+					resolve(await run())
+				} catch (error) {
+					const cancelled = signal.aborted || isUploadCancellation(error)
+					if (upload) {
 						if ((error as AxiosError)?.response) {
 							upload.response = (error as AxiosError).response as AxiosResponse
 						}
-
-						upload.status = UploadStatus.FAILED
-						logger.error(`Failed uploading ${file.name}`, { error, file, upload })
-						reject(t('Failed to upload the file'))
+						upload.status = cancelled ? UploadStatus.CANCELLED : UploadStatus.FAILED
 					}
-
-					// Notify listeners of the upload completion
-					this._notifyAll(upload)
+					if (tempUrl) {
+						try {
+							await axios.request({ method: 'DELETE', url: tempUrl, headers })
+						} catch (cleanupError) {
+							logger.debug('Could not clean up temporary upload workspace', { error: cleanupError, url: tempUrl })
+						}
+					}
+					report(cancelled ? 'cancelled' : 'failed', error)
+					reject(cancelled ? new UploadCancelledError(error) : error)
+				} finally {
+					if (upload) {
+						this._notifyAll(upload)
+					}
+					this.updateStats()
+					this.resetWhenIdle()
 				}
-				this._jobQueue.add(request)
-				this.updateStats()
 			}
-
-			// Reset when upload queue is done
-			// Only when we know we're closing on the last chunks
-			// and/or assembling we can reset the uploader.
-			// Otherwise he queue might be idle for a short time
-			// and clear the Upload queue before we're done.
-			this._jobQueue.onIdle()
-				.then(() => this.reset())
-
-			// Finally return the Upload
-			return upload
-		}) as PCancelable<Upload>
-
-		return promise
+			void settle()
+		})
 	}
 
 	/**
@@ -768,5 +816,4 @@ export class Uploader {
 		}
 		return {}
 	}
-
 }

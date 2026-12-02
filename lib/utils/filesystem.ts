@@ -4,9 +4,35 @@
  */
 // Helpers for the File and Directory API
 
-// Helper to support browser that do not support the API
-export const isFileSystemDirectoryEntry = (o: unknown): o is FileSystemDirectoryEntry => 'FileSystemDirectoryEntry' in window && o instanceof FileSystemDirectoryEntry
+/**
+ * Detect entries even when the browser doesn't expose their constructors.
+ *
+ * @param value Candidate drag-and-drop entry.
+ */
+export function isFileSystemEntry(value: unknown): value is FileSystemEntry {
+	return (typeof FileSystemEntry === 'function' && value instanceof FileSystemEntry)
+		|| (typeof value === 'object' && value !== null
+			&& 'isFile' in value && typeof value.isFile === 'boolean'
+			&& 'isDirectory' in value && typeof value.isDirectory === 'boolean'
+			&& 'fullPath' in value && typeof value.fullPath === 'string')
+}
 
-export const isFileSystemFileEntry = (o: unknown): o is FileSystemFileEntry => 'FileSystemFileEntry' in window && o instanceof FileSystemFileEntry
+/**
+ * Check whether this entry provides a directory reader.
+ *
+ * @param value Candidate drag-and-drop entry.
+ */
+export function isFileSystemDirectoryEntry(value: unknown): value is FileSystemDirectoryEntry {
+	return (typeof FileSystemDirectoryEntry === 'function' && value instanceof FileSystemDirectoryEntry)
+		|| (isFileSystemEntry(value) && value.isDirectory && 'createReader' in value && typeof value.createReader === 'function')
+}
 
-export const isFileSystemEntry = (o: unknown): o is FileSystemEntry => 'FileSystemEntry' in window && o instanceof FileSystemEntry
+/**
+ * Check whether this entry provides a file reader.
+ *
+ * @param value Candidate drag-and-drop entry.
+ */
+export function isFileSystemFileEntry(value: unknown): value is FileSystemFileEntry {
+	return (typeof FileSystemFileEntry === 'function' && value instanceof FileSystemFileEntry)
+		|| (isFileSystemEntry(value) && value.isFile && 'file' in value && typeof value.file === 'function')
+}

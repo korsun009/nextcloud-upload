@@ -65,7 +65,7 @@ describe('Initialize chunks upload temporary workspace', () => {
 		const url = await initChunkWorkspace()
 
 		expect(url).toMatch('https://cloud.example.com/remote.php/dav/uploads/test/web-file-upload-')
-		expect(url.length).toEqual('https://cloud.example.com/remote.php/dav/uploads/test/web-file-upload-123456789abcdefg'.length)
+		expect(url).toMatch(/\/web-file-upload-(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/)
 
 		expect(axiosMock.request).toHaveBeenCalledTimes(1)
 		expect(axiosMock.request).toHaveBeenCalledWith({
@@ -85,7 +85,7 @@ describe('Initialize chunks upload temporary workspace', () => {
 		const url = await initChunkWorkspace('https://cloud.example.com/remote.php/dav/files/test/image.jpg')
 
 		expect(url).toMatch('https://cloud.example.com/remote.php/dav/uploads/test/web-file-upload-')
-		expect(url.length).toEqual('https://cloud.example.com/remote.php/dav/uploads/test/web-file-upload-123456789abcdefg'.length)
+		expect(url).toMatch(/\/web-file-upload-(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/)
 
 		expect(axiosMock.request).toHaveBeenCalledTimes(1)
 		expect(axiosMock.request).toHaveBeenCalledWith({

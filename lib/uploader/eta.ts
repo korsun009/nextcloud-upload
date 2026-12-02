@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+import type { UploadBatchEntry } from './batch.ts'
+
 import { TypedEventTarget } from 'typescript-event-target'
 import { n, t } from '../utils/l10n.ts'
 import { formatFileSize } from '@nextcloud/files'
@@ -23,6 +25,8 @@ interface EtaOptions {
 }
 
 export interface EtaEventsMap {
+	'upload-batch-entry': CustomEvent<UploadBatchEntry>
+	'upload-batch-complete': CustomEvent<{ batchId: string }>
 	pause: CustomEvent
 	reset: CustomEvent
 	resume: CustomEvent

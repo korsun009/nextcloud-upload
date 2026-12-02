@@ -21,6 +21,15 @@ describe('Max chunk size tests', () => {
 		expect(getMaxChunksSize(50 * 1024 * 1024 * 10000)).toBe(5 * 1024 * 1024 * 10)
 	})
 
+	test.each([undefined, 'invalid'])('fits a large file within 10000 parts when max_chunk_size is %s', (value) => {
+		Object.assign(window, { OC: { appConfig: { files: { max_chunk_size: value } } } })
+		const fileSize = 10001 * 10 * 1024 * 1024
+		const chunkSize = getMaxChunksSize(fileSize)
+		const parts = Math.ceil(fileSize / chunkSize)
+		expect(parts).toBeLessThanOrEqual(10000)
+		expect(chunkSize).toBe(Math.ceil(fileSize / 10000))
+	})
+
 	test('Returning disabled chunking config', () => {
 		Object.assign(window, { OC: { appConfig: { files: { max_chunk_size: 0 } } } })
 		expect(getMaxChunksSize()).toBe(0)

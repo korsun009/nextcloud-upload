@@ -107,7 +107,7 @@
 			</template>
 		</NcActions>
 
-		<!-- Stable live region (do not remount — SRs announce text changes on an existing node). -->
+		<!-- Stable live region (do not remount вЂ” SRs announce text changes on an existing node). -->
 		<div class="hidden-visually"
 			role="status"
 			aria-live="polite"
@@ -186,12 +186,12 @@ import NcActions from '@nextcloud/vue/dist/Components/NcActions.js'
 import NcButton from '@nextcloud/vue/dist/Components/NcButton.js'
 import NcIconSvgWrapper from '@nextcloud/vue/dist/Components/NcIconSvgWrapper.js'
 import NcProgressBar from '@nextcloud/vue/dist/Components/NcProgressBar.js'
-
+import { CancelError } from 'p-cancelable'
 import IconCancel from 'vue-material-design-icons/Cancel.vue'
 import IconFolderUpload from 'vue-material-design-icons/FolderUploadOutline.vue'
 import IconPlus from 'vue-material-design-icons/Plus.vue'
 import IconUpload from 'vue-material-design-icons/TrayArrowUp.vue'
-
+import { UploadCancelledError } from '../../errors/UploadCancelledError.ts'
 import { getUploader } from '../../getUploader.ts'
 import { UploaderStatus } from '../../uploader/uploader.ts'
 import { Status as UploadStatus } from '../../upload.ts'
@@ -444,6 +444,7 @@ export default defineComponent({
 	},
 
 	beforeDestroy() {
+		this.uploadManager.removeNotifier(this.onUploadCompletion)
 		this.uploadManager.eta.removeEventListener('update', this.onEtaUpdate)
 		this.uploadManager.eta.removeEventListener('reset', this.onEtaReset)
 	},
@@ -591,14 +592,19 @@ export default defineComponent({
 			const input = this.$refs.input as HTMLInputElement
 			const files = input.files ? Array.from(input.files) : []
 			this.announceUploadStart(files)
+			const content = Array.isArray(this.content) ? [...this.content] : this.content
 
 			try {
 				const uploads = await this.uploadManager
-					.batchUpload('', files, uploadConflictHandler(this.getContent))
+					.batchUpload('', files, uploadConflictHandler(async (path) => Array.isArray(content) ? content : await content(path)))
 				this.announceUploadFinished(uploads)
 			} catch (error) {
-				logger.debug('Error while uploading', { error })
-				this.commitStatusMessage(t('Upload has been cancelled'))
+				if (error instanceof UploadCancelledError || error instanceof CancelError) {
+					this.commitStatusMessage(t('Upload has been cancelled'))
+				} else {
+					logger.error('Error while uploading', { error })
+					this.commitStatusMessage(t('Failed to upload the file'))
+				}
 			} finally {
 				this.queueRevision++
 				this.resetForm()
@@ -638,7 +644,7 @@ export default defineComponent({
 			this.queueRevision++
 			if (upload.status === UploadStatus.FAILED) {
 				this.$emit('failed', upload)
-			} else {
+			} else if (upload.status === UploadStatus.FINISHED) {
 				this.$emit('uploaded', upload)
 			}
 		},
