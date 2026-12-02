@@ -21,7 +21,7 @@ import { isFileSystemFileEntry, readFileEntry } from '../utils/filesystem.ts'
 import { Directory } from '../utils/fileTree.ts'
 import { t } from '../utils/l10n.ts'
 import logger from '../utils/logger.ts'
-import { getChunk, getChunkWorkspaceUrl, initChunkWorkspace, uploadData } from '../utils/upload.ts'
+import { getChunk, initChunkWorkspace, uploadData } from '../utils/upload.ts'
 import { joinUploadPath, newUploadId, waitForUploadValue } from '../utils/uploadBatch.ts'
 import { Eta } from './eta.ts'
 
@@ -653,21 +653,10 @@ export class Uploader {
 				this.updateStats()
 				const fileHeaders = { ...headers, ...this._mtimeHeader(file) }
 				if (chunked) {
-					await enqueueUploadRequest(this._jobQueue, signal, () => {
+					tempUrl = await enqueueUploadRequest(this._jobQueue, signal, () => {
 						signal.throwIfAborted()
 						report('uploading')
-						tempUrl = getChunkWorkspaceUrl(this._isPublic)
-						let uncertainRetry = false
-						return initChunkWorkspace(encodedDestinationFile, retries, this._isPublic, headers, tempUrl, signal, () => {
-							uncertainRetry = true
-						}).catch((error: unknown) => {
-							const status = uploadHttpStatus(error)
-							// A definitive rejection on the first attempt created no workspace.
-							if (!uncertainRetry && status !== undefined && ((status >= 400 && status < 500 && status !== 408) || status === 507)) {
-								tempUrl = undefined
-							}
-							throw error
-						})
+						return initChunkWorkspace(encodedDestinationFile, retries, this._isPublic, headers, signal)
 					})
 					const chunkAbort = new AbortController()
 					const chunkSignal = AbortSignal.any([signal, chunkAbort.signal])
@@ -785,7 +774,8 @@ export class Uploader {
 						}
 						upload.status = cancelled ? UploadStatus.CANCELLED : UploadStatus.FAILED
 					}
-					if (tempUrl) {
+					// The server may still be assembling the file after the MOVE response is lost.
+					if (tempUrl && phase !== 'assembling') {
 						try {
 							await axios.request({ method: 'DELETE', url: tempUrl, headers })
 						} catch (cleanupError) {

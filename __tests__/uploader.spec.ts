@@ -489,18 +489,41 @@ describe('Uploader', () => {
 			expect(upload.response?.status).toBe(507)
 		})
 
-		test('cleans the exact workspace when its creation response was lost', async () => {
+		test.each([
+			['MKCOL', ['MKCOL']],
+			['MOVE', ['MKCOL', 'PUT', 'PUT', 'PUT', 'MOVE']],
+		] as const)('leaves the workspace alone if the %s response is lost', async (failedMethod, expected) => {
 			vi.mocked(getMaxChunksSize).mockReturnValue(2)
 			const lost = new AxiosError('connection closed', AxiosError.ERR_NETWORK)
 			const request = vi.spyOn(axios, 'request').mockImplementation(async (config) => {
-				if (config.method === 'MKCOL') throw lost
+				if (config.method === failedMethod) throw lost
 				return {} as never
 			})
 			const { error } = await uploadAndWait(new File(['bytes'], 'file.txt'))
 			expect(error).toBe(lost)
-			const configs = request.mock.calls.map(([config]) => config)
-			expect(configs.map(({ method }) => method)).toEqual(['MKCOL', 'DELETE'])
-			expect(configs[1].url).toBe(configs[0].url)
+			expect(request.mock.calls.map(([config]) => config.method)).toEqual(expected)
+		})
+
+		test('never uses a workspace rejected by MKCOL after a lost response', async () => {
+			vi.mocked(getMaxChunksSize).mockReturnValue(2)
+			const dispatch = axios.request.bind(axios)
+			const methods: string[] = []
+			vi.spyOn(axios, 'request').mockImplementation((config) => dispatch({
+				...config,
+				'axios-retry': { ...config['axios-retry'], retryDelay: () => 0 },
+				adapter: async (request) => {
+					methods.push(request.method!.toUpperCase())
+					if (methods.length === 1) {
+						throw new AxiosError('connection closed', AxiosError.ERR_NETWORK, request)
+					}
+					throw new AxiosError('Already exists', AxiosError.ERR_BAD_REQUEST, request, undefined, {
+						status: 405, statusText: 'Method Not Allowed', data: '', headers: {}, config: request,
+					})
+				},
+			}))
+			const { error } = await uploadAndWait(new File(['bytes'], 'file.txt'))
+			expect(error).toMatchObject({ response: { status: 405 } })
+			expect(methods).toEqual(['MKCOL', 'MKCOL'])
 		})
 
 		test('cancelling a paused upload sends no requests', async () => {

@@ -112,10 +112,10 @@ export const getChunk = function(file: File, start: number, length: number): Pro
 }
 
 /**
- * Allocate a unique URL before requesting a workspace so a lost response can be cleaned up.
+ * Allocate a unique URL for the chunks of one upload.
  * @param isPublic Whether the destination is a public share.
  */
-export function getChunkWorkspaceUrl(isPublic = false): string {
+function getChunkWorkspaceUrl(isPublic = false): string {
 	let chunksWorkspace: string
 	if (isPublic) {
 		chunksWorkspace = `${getBaseUrl()}/public.php/dav/uploads/${getSharingToken()}`
@@ -133,11 +133,10 @@ export function getChunkWorkspaceUrl(isPublic = false): string {
  * @param retries number of retries
  * @param isPublic whether this upload is in a public share or not
  * @param customHeaders Custom HTTP headers used when creating the workspace (e.g. X-NC-Nickname for file drops)
- * @param url The unique workspace for this upload attempt
  * @param signal The signal for an in-flight creation request
- * @param onUncertainRetry Records a retry after the creation response was lost
  */
-export async function initChunkWorkspace(destinationFile?: string, retries = 5, isPublic = false, customHeaders: Record<string, string> = {}, url = getChunkWorkspaceUrl(isPublic), signal?: AbortSignal, onUncertainRetry?: () => void): Promise<string> {
+export async function initChunkWorkspace(destinationFile?: string, retries = 5, isPublic = false, customHeaders: Record<string, string> = {}, signal?: AbortSignal): Promise<string> {
+	const url = getChunkWorkspaceUrl(isPublic)
 	const headers = { ...customHeaders }
 	if (destinationFile) {
 		headers.Destination = destinationFile
@@ -150,13 +149,6 @@ export async function initChunkWorkspace(destinationFile?: string, retries = 5, 
 		headers,
 		'axios-retry': {
 			retries,
-			...(onUncertainRetry && {
-				onRetry: (_count: number, error: AxiosError) => {
-					if (!error.response) {
-						onUncertainRetry()
-					}
-				},
-			}),
 			retryDelay: (retryCount: number, error: AxiosError) => exponentialDelay(retryCount, error, 1000),
 		},
 	})
