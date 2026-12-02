@@ -7,7 +7,7 @@
  */
 
 import { basename } from '@nextcloud/paths'
-import { isFileSystemDirectoryEntry, isFileSystemFileEntry } from './filesystem.ts'
+import { isFileSystemDirectoryEntry, isFileSystemFileEntry, readFileEntry } from './filesystem.ts'
 import { joinUploadPath, waitForUploadValue } from './uploadBatch.ts'
 
 /**
@@ -87,7 +87,7 @@ export class Directory extends File {
 	async addChild(file: File | FileSystemEntry, onReadError?: ReadFailure, signal?: AbortSignal): Promise<void> {
 		const rootPath = this._path && `${this._path}/`
 		if (isFileSystemFileEntry(file)) {
-			file = await waitForUploadValue(new Promise<File>((resolve, reject) => (file as FileSystemFileEntry).file(resolve, reject)), signal)
+			file = await readFileEntry(file, signal)
 		} else if (isFileSystemDirectoryEntry(file)) {
 			const reader = file.createReader()
 			const child = new Directory(`${rootPath}${file.name}`)

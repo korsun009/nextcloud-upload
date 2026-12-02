@@ -8,6 +8,42 @@ import { Directory } from '../../lib/utils/fileTree.ts'
 describe('file tree utils', () => {
 	afterEach(() => vi.unstubAllGlobals())
 
+	it.each([
+		['NotReadableError', false, 2, true],
+		['NotReadableError', true, 2, false],
+		['NotAllowedError', false, 1, false],
+	] as const)('handles %s (persistent=%s) without losing a sibling', async (name, persistent, expectedAttempts, expectedFile) => {
+		const error = new DOMException('Cannot open file', name)
+		const file = vi.fn<FileSystemFileEntry['file']>((resolve, reject) => {
+			if (persistent || file.mock.calls.length === 1) {
+				reject!(error)
+			} else {
+				resolve(new File(['ok'], 'item.txt'))
+			}
+		})
+		const entry = { name: 'item.txt', fullPath: '/item.txt', isFile: true, isDirectory: false, file } as FileSystemFileEntry
+		const onReadError = vi.fn()
+		const root = new Directory('')
+		await root.addChildren([entry, new File([], 'sibling')], onReadError)
+		expect(file).toHaveBeenCalledTimes(expectedAttempts)
+		expect(root.getChild('item.txt') !== null).toBe(expectedFile)
+		expect(onReadError).toHaveBeenCalledTimes(expectedFile ? 0 : 1)
+		expect(root.getChild('sibling')).toBeInstanceOf(File)
+	})
+
+	it('cancels a transient entry read before retrying', async () => {
+		const abort = new AbortController()
+		const file = vi.fn<FileSystemFileEntry['file']>((_resolve, reject) => {
+			reject!(new DOMException('Busy', 'NotReadableError'))
+			queueMicrotask(() => abort.abort())
+		})
+		const entry = { name: 'item.txt', fullPath: '/item.txt', isFile: true, isDirectory: false, file } as FileSystemFileEntry
+		const onReadError = vi.fn()
+		await expect(new Directory('').addChildren([entry], onReadError, abort.signal)).rejects.toMatchObject({ name: 'AbortError' })
+		expect(file).toHaveBeenCalledTimes(1)
+		expect(onReadError).not.toHaveBeenCalled()
+	})
+
 	it.each([false, true])('reads all directory pages and keeps previously discovered siblings on a later error (%s)', async (failLastPage) => {
 		const lastPageError = new Error('device disconnected')
 		const pages = [Array.from({ length: 100 }, (_, index) => new File([], String(index))), [new File([], 'last.txt')]]

@@ -17,7 +17,7 @@ import PQueue from 'p-queue'
 import { UploadCancelledError } from '../errors/UploadCancelledError.ts'
 import { Upload, Status as UploadStatus } from '../upload.ts'
 import { getMaxChunksSize } from '../utils/config.ts'
-import { isFileSystemFileEntry } from '../utils/filesystem.ts'
+import { isFileSystemFileEntry, readFileEntry } from '../utils/filesystem.ts'
 import { Directory } from '../utils/fileTree.ts'
 import { t } from '../utils/l10n.ts'
 import logger from '../utils/logger.ts'
@@ -484,6 +484,10 @@ export class Uploader {
 	private async uploadDirectory(destination: string, relativePath: string, directory: Directory, callback: ConflictHandler, client: WebDAVClient, batch: Batch): Promise<void> {
 		const folderPath = normalize(`${destination}/${directory.name}`).replace(/\/$/, '')
 		const signal = batch.abort.signal
+		if (directory.readError && directory.children.length === 0) {
+			// Enumeration already recorded the failure. There is no known content to upload.
+			return
+		}
 		const children = directory.children.map((node) => ({ path: joinUploadPath(relativePath, node.name), node }))
 		let selectedForUpload
 		try {
@@ -632,7 +636,7 @@ export class Uploader {
 			}
 			const run = async () => {
 				const file = isFileSystemFileEntry(fileHandle)
-					? await waitForUploadValue(new Promise<File>((resolveFile, rejectFile) => fileHandle.file(resolveFile, rejectFile)), signal)
+					? await readFileEntry(fileHandle, signal)
 					: fileHandle
 				signal.throwIfAborted()
 				const supportsPublicChunking = (getCapabilities() as { dav?: { public_shares_chunking?: boolean } }).dav?.public_shares_chunking ?? false

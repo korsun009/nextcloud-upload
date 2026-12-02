@@ -389,6 +389,27 @@ describe('Uploader', () => {
 				expect(putUrls).toEqual([])
 			})
 
+			test('creates truly empty folders and leaves unreadable directories uncreated', async () => {
+				const directory = (name: string, readable: boolean) => ({
+					name,
+					fullPath: '/' + name,
+					isDirectory: true,
+					isFile: false,
+					createReader: () => ({
+						readEntries: (resolve: FileSystemEntriesCallback, reject: ErrorCallback) => readable
+							? resolve([])
+							: reject(new DOMException('Access denied', 'NotAllowedError')),
+					}),
+				}) as FileSystemDirectoryEntry
+				const uploader = uploaderFor(base)
+				const states = new Map<string, string>()
+				uploader.eta.addEventListener('upload-batch-entry', ({ detail }) => states.set(detail.path, detail.status))
+				await expect(uploader.batchUpload('/', [directory('empty', true), directory('denied', false)])).rejects.toBeInstanceOf(AggregateError)
+				expect(states.get('denied')).toBe('failed')
+				expect(states.get('empty')).toBe('finished')
+				expect(mkcolUrls).toEqual([base + '/empty/'])
+			})
+
 			test('special characters in a public share root', async () => {
 				const publicBase = 'http://cloud.example.com/public.php/dav/files'
 				const uploader = new Uploader(true)

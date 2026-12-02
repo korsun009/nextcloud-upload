@@ -3,6 +3,31 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 // Helpers for the File and Directory API
+import { waitForUploadValue } from './uploadBatch.ts'
+
+/**
+ * Retry a temporarily unreadable local file once. Permissions and missing
+ * files require user intervention and should fail immediately.
+ *
+ * @param entry The file handle returned by the browser.
+ * @param signal Cancels a pending read or retry.
+ */
+export async function readFileEntry(entry: FileSystemFileEntry, signal?: AbortSignal): Promise<File> {
+	const read = () => {
+		signal?.throwIfAborted()
+		return waitForUploadValue(new Promise<File>((resolve, reject) => entry.file(resolve, reject)), signal)
+	}
+	try {
+		return await read()
+	} catch (error) {
+		signal?.throwIfAborted()
+		if ((error as DOMException | null)?.name !== 'NotReadableError') {
+			throw error
+		}
+		await waitForUploadValue(new Promise<void>((resolve) => setTimeout(resolve, 100)), signal)
+		return read()
+	}
+}
 
 /**
  * Detect entries even when the browser doesn't expose their constructors.
