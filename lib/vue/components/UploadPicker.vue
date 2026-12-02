@@ -107,7 +107,7 @@
 			</template>
 		</NcActions>
 
-		<!-- Stable live region (do not remount вЂ” SRs announce text changes on an existing node). -->
+		<!-- Stable live region (do not remount — SRs announce text changes on an existing node). -->
 		<div class="hidden-visually"
 			role="status"
 			aria-live="polite"
